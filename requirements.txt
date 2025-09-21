@@ -1,0 +1,14 @@
+# FastAPI web server
+fastapi
+uvicorn[standard]
+
+# Environment variables
+python-dotenv
+
+# Google Cloud Services
+google-cloud-aiplatform
+google-cloud-storage
+
+# PDF Processing
+PyMuPDF
+python-multipart
