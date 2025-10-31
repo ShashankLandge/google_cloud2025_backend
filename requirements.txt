@@ -8,6 +8,7 @@ python-dotenv
 # Google Cloud Services
 google-cloud-aiplatform
 google-cloud-storage
+google-genai
 
 # PDF Processing
 PyMuPDF

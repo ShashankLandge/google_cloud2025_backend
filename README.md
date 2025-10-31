@@ -46,7 +46,9 @@ This repository contains an MVP FastAPI backend to build a RAG-based legal docum
    ```
 
 ### Notes & Caveats
+
 - Vertex RAG `import_files` can run asynchronously server-side — it may take time to index documents. The server tries a retrieval after import but you should check import status in Vertex Console for large files.
-- For deterministic risk *levels*, this project computes deterministic scores server-side (rule/keyword based) and **passes those levels to the LLM** only for generating explanatory text. That makes severity assignment repeatable.
+- For deterministic risk _levels_, this project computes deterministic scores server-side (rule/keyword based) and **passes those levels to the LLM** only for generating explanatory text. That makes severity assignment repeatable.
 - See Google Vertex AI RAG docs: Quickstart & Import Files for best practices.
 
+##python -m uvicorn main:app --reload --host 0.0.0.0 --port 8000

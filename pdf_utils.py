@@ -1,7 +1,7 @@
 """
-PDF utilities: extract text and simple metadata using PyMuPDF (fitz).
+pdf_utils.py - PDF utilities: extract text using PyMuPDF (fitz).
 """
-import fitz
+import fitz  # PyMuPDF
 from typing import Dict, Any
 
 def extract_text_from_pdf(path: str) -> Dict[str, Any]:
@@ -22,8 +22,9 @@ def extract_text_from_pdf(path: str) -> Dict[str, Any]:
         # normalize newlines
         text = text.replace('\r\n', '\n')
         start = char_cursor
-        full_text_parts.append(text + "\n")
+        full_text_parts.append(text + "\n") # Add newline between pages
         char_cursor += len(text) + 1
         pages.append({"page_number": i+1, "text": text, "start_char": start, "end_char": char_cursor-1})
+    
     full_text = "".join(full_text_parts)
     return {"full_text": full_text, "pages": pages}

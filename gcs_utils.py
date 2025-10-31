@@ -1,13 +1,14 @@
 """
-GCS helpers to upload files and generate gs:// path.
+gcs_utils.py - Utilities for Google Cloud Storage
 """
+
 import os
 import json
 from google.cloud import storage
 from google.oauth2 import service_account
-from typing import Tuple
+from typing import Optional
 
-def get_storage_client(creds_input: str = None):
+def get_storage_client(creds_input: Optional[str] = None):
     """
     Create a storage.Client. creds_input may be either:
     - a filesystem path to a service account JSON file, or
@@ -15,6 +16,9 @@ def get_storage_client(creds_input: str = None):
 
     If creds_input is None, falls back to default ADC/ambient credentials.
     """
+    if not creds_input:
+        creds_input = os.environ.get("GCP_CREDENTIALS") or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+
     if creds_input:
         # If it's a path to a file, prefer that.
         if os.path.isfile(creds_input):
@@ -33,13 +37,10 @@ def get_storage_client(creds_input: str = None):
     # No explicit credentials provided: rely on ADC / environment / metadata.
     return storage.Client()
 
-def upload_file_to_gcs(local_path: str, bucket_name: str, dest_blob_name: str, creds_path: str = None) -> str:
+def upload_file_to_gcs(local_path: str, bucket_name: str, dest_blob_name: str, creds_path: Optional[str] = None) -> str:
     """
     Upload a local file to GCS and return the gs:// path.
-
-    creds_path is intentionally named for backwards-compatibility but may be:
-    - a filesystem path to the JSON key file, or
-    - the full JSON string of the key (as copied into an env var).
+    creds_path is used to get the storage client.
     """
     client = get_storage_client(creds_path)
     bucket = client.bucket(bucket_name)
