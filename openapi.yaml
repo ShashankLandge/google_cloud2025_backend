@@ -1,0 +1,226 @@
+openapi: 3.0.3
+info:
+  title: "Legal Document Analysis API"
+  description: "An API for uploading, analyzing, and chatting with legal documents using Vertex AI."
+  version: "1.0.0"
+servers:
+  - url: "http://localhost:8000"
+    description: "Local development server"
+paths:
+  /upload:
+    post:
+      summary: "Upload a PDF document"
+      description: "Uploads a PDF file for analysis. The file is processed in the background to extract text, analyze for risks, and build a RAG index."
+      operationId: "upload_pdf_upload_post"
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: "The PDF file to upload."
+      responses:
+        "200":
+          description: "Successful upload. Analysis has started in the background."
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  doc_id:
+                    type: string
+                    format: uuid
+                    description: "A unique identifier for the uploaded document."
+                    example: "c1e906fd-654c-4259-97a6-173827c03cbe"
+                  filename:
+                    type: string
+                    description: "The name of the uploaded file."
+                    example: "18325926-Rental-Agreement-1.pdf"
+                  message:
+                    type: string
+                    description: "A confirmation message."
+                    example: "Document uploaded. Analysis and RAG indexing started in background."
+                  analysis_status:
+                    type: string
+                    description: "The initial status of the document analysis."
+                    example: "PROCESSING"
+                  rag_status:
+                    type: string
+                    description: "The initial status of the RAG indexing."
+                    example: "BUILDING"
+        "400":
+          description: "Bad Request - e.g., not a PDF file."
+  /status/{doc_id}:
+    get:
+      summary: "Get Document Status"
+      description: "Retrieves the current processing status of a document, including analysis and RAG indexing."
+      operationId: "get_status_status__doc_id__get"
+      parameters:
+        - name: doc_id
+          in: path
+          required: true
+          description: "The unique identifier of the document."
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: "The current status of the document."
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  doc_id:
+                    type: string
+                    format: uuid
+                    example: "81690532-0a98-493e-8e4e-88e88eee8a9e"
+                  analysis_status:
+                    type: string
+                    enum: [READY, PROCESSING, FAILED]
+                    description: "Status of the text analysis and risk extraction."
+                    example: "READY"
+                  rag_status:
+                    type: string
+                    enum: [READY, BUILDING, FAILED]
+                    description: "Status of the RAG index."
+                    example: "FAILED"
+                  rag_error:
+                    type: string
+                    nullable: true
+                    description: "An error message if RAG indexing failed."
+                    example: "('Failed in retrieving contexts due to: ', ResourceExhausted('Quota exceeded...'))"
+        "404":
+          description: "Document not found."
+  /summary/{doc_id}:
+    get:
+      summary: "Get Document Summary"
+      description: "Retrieves a generated summary for the specified document. This should be called after the 'analysis_status' is 'READY'."
+      operationId: "get_summary_summary__doc_id__get"
+      parameters:
+        - name: doc_id
+          in: path
+          required: true
+          description: "The unique identifier of the document."
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: "A summary of the document."
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  doc_id:
+                    type: string
+                    format: uuid
+                    example: "81690532-0a98-493e-8e4e-88e88eee8a9e"
+                  summary:
+                    type: string
+                    description: "A multi-part summary of the document including an executive summary, key obligations, and a plain-language explanation."
+                    example: "Here's a summary of the rental agreement:\n\n1.  **Executive Summary:**\nThis rental agreement... \n\n2.  **Key Obligations/Clauses:**\n\n*   **Term:** The agreement is for 11 months...\n\n3.  **Purpose and Responsibilities:**\nThis rental agreement establishes a legal framework..."
+        "404":
+          description: "Document not found."
+  /risks/{doc_id}:
+    get:
+      summary: "Get Document Risks"
+      description: "Retrieves the identified risks for the specified document. This should be called after the 'analysis_status' is 'READY'."
+      operationId: "get_risks_risks__doc_id__get"
+      parameters:
+        - name: doc_id
+          in: path
+          required: true
+          description: "The unique identifier of the document."
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: "A list of identified risks in the document."
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  doc_id:
+                    type: string
+                    format: uuid
+                    example: "81690532-0a98-493e-8e4e-88e88eee8a9e"
+                  risks:
+                    type: object
+                    properties:
+                      raw_llm_output:
+                        type: string
+                        description: "The raw, unparsed JSON output from the language model."
+                      server_risks:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            id:
+                              type: string
+                            severity_level:
+                              type: string
+                            severity_score:
+                              type: integer
+                            snippet:
+                              type: string
+                            label:
+                              type: string
+        "404":
+          description: "Document not found."
+  /chat:
+    post:
+      summary: "Chat with a Document"
+      description: "Sends a message to the AI assistant to ask a question about a specific document. The response is grounded in the document's content using RAG."
+      operationId: "chat_chat_post"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - doc_id
+                - message
+              properties:
+                doc_id:
+                  type: string
+                  format: uuid
+                  description: "The unique identifier of the document to chat with."
+                message:
+                  type: string
+                  description: "The user's question or message."
+                session_id:
+                  type: string
+                  format: uuid
+                  nullable: true
+                  description: "An optional session ID to maintain conversation history (not fully implemented in current backend)."
+      responses:
+        "200":
+          description: "The AI assistant's response."
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  doc_id:
+                    type: string
+                    format: uuid
+                    example: "81690532-0a98-493e-8e4e-88e88eee8a9e"
+                  response:
+                    type: string
+                    description: "The assistant's answer to the user's message."
+                    example: "The document does not contain information on that topic.\n"
+                  is_rag_grounded:
+                    type: boolean
+                    description: "Indicates if the response was successfully grounded using the RAG index."
+                    example: false
+        "404":
+          description: "Document not found."

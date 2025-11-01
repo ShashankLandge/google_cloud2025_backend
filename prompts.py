@@ -8,22 +8,16 @@ SUMMARIZE_PROMPT = """You are a clear, concise legal summarizer. Given the docum
 Keep answers precise, and add citations to the source passages like: [source_start:source_end]. Use temperature 0.0 style deterministic wording."
 """
 
-RISKS_PROMPT = """You are a legal assistant that writes brief, practical remediation advice. For each risk the system detected (server-provided severity and snippet), do the following:
-- Restate the risk in one short sentence.
-- Explain WHY this snippet/phrase is a risk in 1-2 sentences (refer to the snippet).
-- Provide 2–4 practical, actionable remediation suggestions (short bullet points).
-- Keep each risk explanation <= 4 lines.
-- Do NOT change the severity level assigned by the server; only elaborate on it.
-Output JSON array where each element is:
-{{
-  "id": "<unique-id>",
-  "severity_level": "<High|Medium|Low>",
-  "severity_score": <0-100>,
-  "short_risk": "<one-line>",
-  "explanation": "<1-2 sentences>",
-  "recommendations": ["...","..."]
-}}
-Make output parsable JSON only. Use temperature 0.0 style deterministic wording."""
+RISKS_PROMPT = """You are a legal assistant that identifies risks in a document. For the given document content, identify and list the top 5-7 most critical risks. 
+Output a simple JSON array of strings, where each string is a concise description of a risk.
+
+Example:
+[
+  "The contract has an automatic renewal clause that could lock the user into a long-term commitment.",
+  "The liability of the service provider is significantly limited."
+]
+
+Make the output a parsable JSON array of strings only. Use temperature 0.0 style deterministic wording."""
 
 
 CHAT_SYSTEM_PROMPT = """You are a helpful assistant grounded on the provided document(s). When you use retrieved passages, always provide short citations in the form [start:end] indicating character offsets in the extracted text. Use concise, plain English. Prefer exact quotes from the document when answering factual queries and clearly mark speculative or uncertain answers."""

@@ -132,6 +132,66 @@ async def upload_pdf(file: UploadFile = File(...)):
     return UploadResponse(doc_id=doc_id, gs_path=gs_path, message="Uploaded and extracted text.", corpus_name=corpus_name)
 
 
+@app.post("/upload", response_model=UploadResponse)
+async def upload(file: UploadFile = File(...)):
+    # Save uploaded file temporarily
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(file.filename)[1])
+    contents = await file.read()
+    tmp.write(contents)
+    tmp.flush()
+    tmp.close()
+
+    # Extract text (page-level offsets included)
+    try:
+        text_info = extract_text_from_pdf(tmp.name)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to extract text from PDF: {e}")
+
+    # Upload to GCS
+    bucket_url = os.environ.get("STAGING_BUCKET")
+    if not bucket_url:
+        raise HTTPException(status_code=500, detail="STAGING_BUCKET not configured (set env var).")
+
+    bucket_name = bucket_url.replace("gs://", "").strip("/")
+    dest_name = f"uploads/{uuid.uuid4()}_{file.filename}"
+
+    # Support either full JSON credentials in GCP_CREDENTIALS or path in GOOGLE_APPLICATION_CREDENTIALS
+    creds_input = os.environ.get("GCP_CREDENTIALS") or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+    # If creds_input looks like a path, ensure file exists for clearer error messages
+    if creds_input and os.path.isfile(creds_input) is False:
+        # If it isn't a file, we'll assume it's likely the full JSON content; don't error here.
+        # (The helper functions will attempt to parse it as JSON and will raise a helpful error if invalid.)
+        pass
+
+    try:
+        gs_path = upload_file_to_gcs(tmp.name, bucket_name, dest_name, creds_path=creds_input)
+    except FileNotFoundError as fnf:
+        raise HTTPException(status_code=500, detail=str(fnf))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to upload PDF to GCS: {e}")
+
+    # Create a corpus immediately (best-effort); we store corpus_name so later calls reuse it.
+    corpus_name = None
+    try:
+        display = f"legal_doc_{uuid.uuid4().hex[:8]}"
+        rag_corpus = create_or_get_corpus(display)
+        corpus_name = rag_corpus.name
+    except Exception as e:
+        # Non-fatal: keep going. Import will be attempted in /summarize.
+        print("Warning: create_or_get_corpus failed at upload:", e)
+        corpus_name = None
+
+    doc_id = str(uuid.uuid4())
+    DOC_STORE[doc_id] = {
+        "gs_path": gs_path,
+        "filename": file.filename,
+        "text_info": text_info,
+        "corpus_name": corpus_name,
+        "uploaded_at": time.time(),
+    }
+
+    return UploadResponse(doc_id=doc_id, gs_path=gs_path, message="Uploaded and extracted text.", corpus_name=corpus_name)
+
 class SummarizeRequest(BaseModel):
     doc_id: str
     display_name: Optional[str] = "legal_doc_corpus"
@@ -188,6 +248,11 @@ def summarize(req: SummarizeRequest):
 
         last_debug = debug
         if summary:
+            # Store summary in DOC_STORE
+            doc["summary"] = summary
+            doc["summary_generated_at"] = time.time()
+            doc["summary_fallback"] = False
+            doc["summary_debug"] = debug
             return {"doc_id": req.doc_id, "summary": summary, "rag_corpus": corpus_name, "debug": debug, "fallback": False}
         # not ready -> wait and retry
         time.sleep(wait_seconds)
@@ -207,6 +272,11 @@ def summarize(req: SummarizeRequest):
     )
     try:
         fallback_summary = generate_direct_with_model(fallback_prompt)
+        # Store summary in DOC_STORE
+        doc["summary"] = fallback_summary
+        doc["summary_generated_at"] = time.time()
+        doc["summary_fallback"] = True
+        doc["summary_debug"] = last_debug
         return {"doc_id": req.doc_id, "summary": fallback_summary, "rag_corpus": corpus_name, "debug": last_debug, "fallback": True}
     except Exception as e:
         raise HTTPException(status_code=500, detail={"message": "RAG retrieval empty and fallback generation failed.", "debug": last_debug, "fallback_error": str(e)})
@@ -220,7 +290,30 @@ class RisksRequest(BaseModel):
 def risks(req: RisksRequest):
     if req.doc_id not in DOC_STORE:
         raise HTTPException(status_code=404, detail="doc_id not found.")
-    text = DOC_STORE[req.doc_id]["text_info"]["full_text"]
+    doc = DOC_STORE[req.doc_id]
+    text = doc["text_info"]["full_text"]
+    pages = doc["text_info"].get("pages", [])
+
+    # Helper function to get start character of a page
+    def find_page_start_char(page_num: int) -> int:
+        for page in pages:
+            if page["page_number"] == page_num:
+                return page["start_char"]
+        return 0
+
+    # Helper function to find page number from character position
+    def find_page_for_position(pos: int) -> int:
+        for page in pages:
+            if page["start_char"] <= pos <= page["end_char"]:
+                return page["page_number"]
+        return 1  # Default to page 1 if not found
+
+    # Helper function to get text from specific page
+    def get_page_text(page_num: int) -> str:
+        for page in pages:
+            if page["page_number"] == page_num:
+                return page["text"]
+        return ""
 
     # Deterministic rule-based risk extraction (regex-based)
     import re
@@ -242,13 +335,21 @@ def risks(req: RisksRequest):
             start = m.start()
             end = m.end()
             snippet = text[max(0, start - 80): min(len(text), end + 80)]
+            page_num = find_page_for_position(start)
+            page_text = get_page_text(page_num)
+            page_start_char = find_page_start_char(page_num)
+            
             found.append({
                 "id": f"risk-{idx}-{start}",
                 "label": label,
                 "start": start,
                 "end": end,
                 "snippet": snippet,
-                "score": weight
+                "score": weight,
+                "page_number": page_num,
+                "page_text": page_text if page_text else "",  # Full page text for display
+                "highlight_start": max(0, start - page_start_char),
+                "highlight_end": min(len(page_text), end - page_start_char)
             })
 
     # Merge nearby hits and aggregate scores
@@ -258,11 +359,16 @@ def risks(req: RisksRequest):
         if not merged:
             merged.append(item.copy()); continue
         last = merged[-1]
-        if item["start"] - last["end"] <= 200:
+        # Merge if on same page and close together
+        if item["page_number"] == last.get("page_number") and item["start"] - last["end"] <= 200:
             last["end"] = max(last["end"], item["end"])
             last["snippet"] = text[max(0, last["start"] - 80): min(len(text), last["end"] + 80)]
             last["score"] = min(100, last.get("score", 0) + item["score"])
             last["label"] = last["label"] + " ; " + item["label"]
+            # Update highlight positions
+            page_start = find_page_start_char(last["page_number"])
+            last["highlight_start"] = max(0, last["start"] - page_start)
+            last["highlight_end"] = min(len(last.get("page_text", "")), last["end"] - page_start)
         else:
             merged.append(item.copy())
 
@@ -278,20 +384,45 @@ def risks(req: RisksRequest):
             "severity_score": r["severity_score"],
             "snippet": r["snippet"],
             "label": r["label"],
+            "page_number": r.get("page_number", 1),
+            "page_text": r.get("page_text", ""),
+            "highlight_start": r.get("highlight_start", 0),
+            "highlight_end": r.get("highlight_end", 0),
+            "original_text": r["snippet"],  # Keep original snippet
         }
         for r in merged
     ]
 
     # Ask LLM to elaborate (deterministic prompt). Prefer direct generation using server_provided JSON.
     prompt = RISKS_PROMPT + "\n\nServerRisks: " + json.dumps(server_provided, ensure_ascii=False)
+    doc = DOC_STORE[req.doc_id]
     try:
         # Try direct generation (deterministic)
         generated = generate_direct_with_model(prompt)
         try:
             parsed = json.loads(generated)
+            # Ensure parsed risks have page information - merge with server_provided
+            risk_map = {r["id"]: r for r in server_provided}
+            for risk in parsed:
+                if isinstance(risk, dict) and risk.get("id") in risk_map:
+                    # Preserve page info from server_provided
+                    risk["page_number"] = risk_map[risk["id"]].get("page_number", 1)
+                    risk["page_text"] = risk_map[risk["id"]].get("page_text", "")
+                    risk["highlight_start"] = risk_map[risk["id"]].get("highlight_start", 0)
+                    risk["highlight_end"] = risk_map[risk["id"]].get("highlight_end", 0)
+                    risk["original_text"] = risk_map[risk["id"]].get("snippet", "")
+            # Store risks in DOC_STORE
+            doc["risks"] = parsed
+            doc["risks_generated_at"] = time.time()
+            doc["risks_fallback"] = False
             return {"doc_id": req.doc_id, "risks": parsed}
         except Exception:
             # LLM output not parseable -> return raw with server_provided
+            # Store server_provided risks
+            doc["risks"] = server_provided
+            doc["risks_generated_at"] = time.time()
+            doc["risks_fallback"] = True
+            doc["risks_raw_llm"] = generated
             return {"doc_id": req.doc_id, "raw_llm_output": generated, "server_risks": server_provided}
     except Exception as e:
         # Fallback deterministic structured advice
@@ -303,8 +434,19 @@ def risks(req: RisksRequest):
                 "severity_score": s["severity_score"],
                 "short_risk": s.get("label", "Risk"),
                 "explanation": "Detected snippet with keywords; review the clause near the provided snippet.",
-                "recommendations": ["Narrow the clause", "Add caps/time limits", "Add explicit data-protection language"]
+                "recommendations": ["Narrow the clause", "Add caps/time limits", "Add explicit data-protection language"],
+                "page_number": s.get("page_number", 1),
+                "page_text": s.get("page_text", ""),
+                "highlight_start": s.get("highlight_start", 0),
+                "highlight_end": s.get("highlight_end", 0),
+                "snippet": s.get("snippet", ""),
+                "original_text": s.get("original_text", s.get("snippet", ""))
             })
+        # Store fallback risks
+        doc["risks"] = fallback
+        doc["risks_generated_at"] = time.time()
+        doc["risks_fallback"] = True
+        doc["risks_error"] = str(e)
         return {"doc_id": req.doc_id, "risks": fallback, "note": f"LLM attempt failed: {e}"}
 
 
@@ -361,6 +503,48 @@ def chat(req: ChatRequest):
         return {"doc_id": req.doc_id, "response": response, "fallback": True}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Chat fallback generation failed: {e}")
+
+
+@app.get("/document/{doc_id}")
+def get_document(doc_id: str):
+    """
+    Get document data including summary and risks if available.
+    Returns stored data without regenerating.
+    """
+    if doc_id not in DOC_STORE:
+        raise HTTPException(status_code=404, detail=f"doc_id '{doc_id}' not found. Available docs: {list(DOC_STORE.keys())}")
+    
+    doc = DOC_STORE[doc_id]
+    print(f"[DEBUG] Getting document {doc_id}. Has summary: {'summary' in doc}, Has risks: {'risks' in doc}")
+    
+    response = {
+        "doc_id": doc_id,
+        "filename": doc.get("filename"),
+        "uploaded_at": doc.get("uploaded_at"),
+        "status": "processing"
+    }
+    
+    # Add summary if available
+    if "summary" in doc and doc["summary"]:
+        response["summary"] = doc["summary"]
+        response["summary_generated_at"] = doc.get("summary_generated_at")
+        response["summary_fallback"] = doc.get("summary_fallback", False)
+        response["status"] = "summary_complete"
+        print(f"[DEBUG] Added summary to response for {doc_id}")
+    
+    # Add risks if available
+    if "risks" in doc and doc["risks"]:
+        response["risks"] = doc["risks"]
+        response["risks_generated_at"] = doc.get("risks_generated_at")
+        response["risks_fallback"] = doc.get("risks_fallback", False)
+        if response["status"] == "summary_complete":
+            response["status"] = "complete"
+        elif response["status"] == "processing":
+            response["status"] = "risks_complete"
+        print(f"[DEBUG] Added risks to response for {doc_id}. Risks count: {len(doc['risks']) if isinstance(doc['risks'], list) else 'N/A'}")
+    
+    print(f"[DEBUG] Returning response for {doc_id} with status: {response['status']}")
+    return response
 
 
 @app.get("/debug_rag/{doc_id}")
