@@ -32,7 +32,7 @@ from rag_service import (
     generate_direct_with_model,
     check_rag_retrieval,
 )
-from prompts import SUMMARIZE_PROMPT, RISKS_PROMPT, CHAT_SYSTEM_PROMPT
+from prompts import SUMMARIZE_PROMPT, RISKS_PROMPT, CHAT_SYSTEM_PROMPT, LAWYER_QUESTIONS_PROMPT
 from fastapi.middleware.cors import CORSMiddleware
 
 app = FastAPI(title="Legal RAG FastAPI (Vertex AI) - Corrected")
@@ -364,7 +364,10 @@ def risks(req: RisksRequest):
             last["end"] = max(last["end"], item["end"])
             last["snippet"] = text[max(0, last["start"] - 80): min(len(text), last["end"] + 80)]
             last["score"] = min(100, last.get("score", 0) + item["score"])
-            last["label"] = last["label"] + " ; " + item["label"]
+            # Merge labels without duplicates
+            existing_labels = set(last["label"].split(" ; "))
+            if item["label"] not in existing_labels:
+                last["label"] = last["label"] + " ; " + item["label"]
             # Update highlight positions
             page_start = find_page_start_char(last["page_number"])
             last["highlight_start"] = max(0, last["start"] - page_start)
@@ -377,13 +380,27 @@ def risks(req: RisksRequest):
         r["severity_score"] = sc
         r["severity_level"] = "High" if sc >= 70 else ("Medium" if sc >= 40 else "Low")
 
+    # Clean labels - use first unique part if multiple labels concatenated
+    def clean_label(label_str: str) -> str:
+        if " ; " in label_str:
+            parts = [p.strip() for p in label_str.split(" ; ")]
+            # Remove duplicates while preserving order
+            seen = set()
+            unique_parts = []
+            for part in parts:
+                if part not in seen:
+                    seen.add(part)
+                    unique_parts.append(part)
+            return unique_parts[0]  # Use first unique label as primary
+        return label_str.strip()
+
     server_provided = [
         {
             "id": r["id"],
             "severity_level": r["severity_level"],
             "severity_score": r["severity_score"],
             "snippet": r["snippet"],
-            "label": r["label"],
+            "label": clean_label(r["label"]),  # Clean label to avoid duplicates
             "page_number": r.get("page_number", 1),
             "page_text": r.get("page_text", ""),
             "highlight_start": r.get("highlight_start", 0),
@@ -425,16 +442,115 @@ def risks(req: RisksRequest):
             doc["risks_raw_llm"] = generated
             return {"doc_id": req.doc_id, "raw_llm_output": generated, "server_risks": server_provided}
     except Exception as e:
-        # Fallback deterministic structured advice
+        # Fallback deterministic structured advice - generate better explanations based on label
+        def get_fallback_explanation(label: str) -> str:
+            """Generate contextual explanation based on risk label"""
+            label_lower = label.lower()
+            if "termination" in label_lower:
+                return "This clause provides one-sided termination rights that may not be in your favor. Review the terms carefully to understand when and how the contract can be ended, and whether you have similar rights."
+            elif "liability" in label_lower or "liabilit" in label_lower:
+                return "This clause limits or expands liability in ways that may affect your legal protection. Understanding liability terms is crucial for risk management and dispute resolution."
+            elif "penalt" in label_lower:
+                return "This clause outlines penalties or liquidated damages that may be imposed. Ensure the amounts and triggers are reasonable and clearly defined."
+            elif "indemnif" in label_lower:
+                return "This indemnity clause may require you to compensate another party for losses. Indemnity clauses can be broad and may expose you to unexpected financial liability."
+            elif "warrant" in label_lower:
+                return "This warranty clause may be overly broad or missing important protections. Warranties define what is guaranteed and what is not, affecting your legal recourse."
+            elif "confident" in label_lower:
+                return "This confidentiality clause may have weak data protection terms. Ensure adequate protections for sensitive information are in place."
+            elif "governing law" in label_lower:
+                return "This clause specifies which jurisdiction's laws apply to disputes. This may not be favorable if it requires litigation in a distant location."
+            elif "assign" in label_lower:
+                return "This clause restricts assignment or transfer of rights. This may limit your ability to transfer the contract or your rights under it."
+            elif "notice" in label_lower:
+                return "This clause sets notice periods that may be too short. Short notice periods can make it difficult to respond or exercise your rights in time."
+            elif "automatic" in label_lower:
+                return "This clause includes automatic renewal provisions that could lock you into extended commitments. Automatic renewals often occur without active consent."
+            else:
+                return f"This clause ({label}) contains terms that may require careful review. Consider consulting with a legal professional to fully understand the implications."
+
+        def get_fallback_recommendations(label: str) -> list:
+            """Generate contextual recommendations based on risk label"""
+            label_lower = label.lower()
+            if "termination" in label_lower:
+                return [
+                    "Request mutual termination rights or 'just cause' requirements",
+                    "Negotiate longer notice periods (60-90 days)",
+                    "Add tenant protection clause for termination only for material breaches"
+                ]
+            elif "liability" in label_lower or "liabilit" in label_lower:
+                return [
+                    "Cap liability amounts to reasonable limits",
+                    "Ensure liability terms are mutual and fair",
+                    "Consider adding liability insurance requirements"
+                ]
+            elif "penalt" in label_lower:
+                return [
+                    "Negotiate reasonable penalty amounts",
+                    "Ensure penalty triggers are clearly defined",
+                    "Request opportunity to cure before penalties apply"
+                ]
+            elif "indemnif" in label_lower:
+                return [
+                    "Narrow the indemnity scope to specific situations",
+                    "Add exceptions for the other party's negligence",
+                    "Cap indemnity amounts or require insurance"
+                ]
+            elif "warrant" in label_lower:
+                return [
+                    "Clarify warranty scope and duration",
+                    "Ensure adequate warranty disclaimers if needed",
+                    "Add specific warranty language for key components"
+                ]
+            elif "confident" in label_lower:
+                return [
+                    "Strengthen data protection language",
+                    "Add specific data breach notification requirements",
+                    "Ensure compliance with applicable privacy laws"
+                ]
+            elif "governing law" in label_lower:
+                return [
+                    "Negotiate jurisdiction closer to your location",
+                    "Consider arbitration as alternative dispute resolution",
+                    "Ensure you understand the implications of chosen jurisdiction"
+                ]
+            elif "assign" in label_lower:
+                return [
+                    "Request right to assign with notice",
+                    "Negotiate reasonable assignment restrictions only",
+                    "Add exceptions for assignment to affiliates"
+                ]
+            elif "notice" in label_lower:
+                return [
+                    "Request longer notice periods (30-60 days minimum)",
+                    "Ensure multiple notice methods are accepted",
+                    "Clarify when notice is considered delivered"
+                ]
+            elif "automatic" in label_lower:
+                return [
+                    "Request opt-in rather than opt-out renewal",
+                    "Negotiate shorter renewal periods",
+                    "Add clear cancellation rights before renewal"
+                ]
+            else:
+                return [
+                    "Review the specific clause with a legal professional",
+                    "Request clarification of ambiguous terms",
+                    "Negotiate modifications to better protect your interests"
+                ]
+
         fallback = []
         for s in server_provided:
+            # Use first label if multiple labels are concatenated
+            primary_label = s.get("label", "Risk").split(" ; ")[0] if " ; " in s.get("label", "") else s.get("label", "Risk")
+            
             fallback.append({
                 "id": s["id"],
                 "severity_level": s["severity_level"],
                 "severity_score": s["severity_score"],
-                "short_risk": s.get("label", "Risk"),
-                "explanation": "Detected snippet with keywords; review the clause near the provided snippet.",
-                "recommendations": ["Narrow the clause", "Add caps/time limits", "Add explicit data-protection language"],
+                "short_risk": primary_label,
+                "explanation": get_fallback_explanation(primary_label),
+                "recommendations": get_fallback_recommendations(primary_label),
                 "page_number": s.get("page_number", 1),
                 "page_text": s.get("page_text", ""),
                 "highlight_start": s.get("highlight_start", 0),
@@ -503,6 +619,88 @@ def chat(req: ChatRequest):
         return {"doc_id": req.doc_id, "response": response, "fallback": True}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Chat fallback generation failed: {e}")
+
+
+class LawyerQuestionsRequest(BaseModel):
+    doc_id: str
+
+
+@app.post("/lawyer-questions")
+def generate_lawyer_questions(req: LawyerQuestionsRequest):
+    """
+    Generate 0-4 questions that should be asked to a real lawyer for professional legal advice.
+    Human-in-the-loop feature.
+    """
+    if req.doc_id not in DOC_STORE:
+        raise HTTPException(status_code=404, detail="doc_id not found.")
+    
+    doc = DOC_STORE[req.doc_id]
+    doc_text = doc["text_info"].get("full_text", "")
+    summary = doc.get("summary", "")
+    risks = doc.get("risks", [])
+    
+    # Build context from summary, risks, and document text
+    context_parts = []
+    if summary:
+        context_parts.append(f"Document Summary:\n{summary}")
+    
+    if risks and len(risks) > 0:
+        risk_descriptions = []
+        for risk in risks[:5]:  # Top 5 risks
+            risk_desc = f"- {risk.get('short_risk', risk.get('label', 'Risk'))}: {risk.get('explanation', '')}"
+            risk_descriptions.append(risk_desc)
+        context_parts.append(f"Identified Risks:\n" + "\n".join(risk_descriptions))
+    
+    # Include document excerpt
+    doc_excerpt = doc_text[:6000]  # Enough context but not too long
+    context_parts.append(f"Document Excerpt:\n{doc_excerpt}")
+    
+    full_context = "\n\n".join(context_parts)
+    prompt = LAWYER_QUESTIONS_PROMPT + "\n\n" + full_context
+    
+    try:
+        generated = generate_direct_with_model(prompt)
+        try:
+            # Try to parse as JSON array
+            questions = json.loads(generated)
+            if isinstance(questions, list):
+                # Filter and limit to 4 questions max
+                questions = [q for q in questions if isinstance(q, str) and q.strip()][:4]
+                return {
+                    "doc_id": req.doc_id,
+                    "questions": questions,
+                    "count": len(questions)
+                }
+            else:
+                # If not a list, try to extract questions from text
+                questions = []
+                return {"doc_id": req.doc_id, "questions": questions, "count": 0}
+        except json.JSONDecodeError:
+            # Try to extract questions from plain text
+            questions = []
+            lines = generated.split('\n')
+            for line in lines:
+                line = line.strip()
+                if line and (line.startswith('"') or line.startswith('-') or line.startswith('•')):
+                    # Remove quotes, bullets, numbers
+                    q = line.lstrip('"-•0123456789. ').strip()
+                    if q and len(q) > 20:  # Reasonable question length
+                        questions.append(q)
+                        if len(questions) >= 4:
+                            break
+            return {
+                "doc_id": req.doc_id,
+                "questions": questions[:4],
+                "count": len(questions[:4])
+            }
+    except Exception as e:
+        # Fallback: return empty questions if generation fails
+        return {
+            "doc_id": req.doc_id,
+            "questions": [],
+            "count": 0,
+            "error": str(e)
+        }
 
 
 @app.get("/document/{doc_id}")
